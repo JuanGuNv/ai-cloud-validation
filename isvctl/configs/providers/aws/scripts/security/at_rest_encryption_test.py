@@ -16,19 +16,26 @@
 
 """Verify mandatory encryption of all data at rest (AWS reference, SEC20-01).
 
-Read-only EC2/EBS posture check bounded to MAX_RESOURCES_PER_SERVICE resources
-per surface (intentionally scoped to EC2/EBS rather than an account-wide audit
-across all storage services; S3 enforces default SSE-S3 encryption globally on
-AWS):
+Read-only regional AWS storage posture check across EC2/EBS and EFS (traverses
+every page without truncation; S3 enforces default SSE-S3 encryption globally on
+AWS, while EBS snapshots and pre-existing S3 objects are outside this probe's
+scope):
 
   1. default_encryption_enabled: Regional EBS encryption-by-default is enabled
      (``ec2:GetEbsEncryptionByDefault``).
-  2. network_storage_encrypted:  Every sampled EBS volume has
-     ``Encrypted=True`` (``ec2:DescribeVolumes``).
-  3. local_storage_encrypted:    Every sampled non-terminated EC2 instance
+  2. network_storage_encrypted:  Every EBS volume (``ec2:DescribeVolumes``) and
+     every EFS file system (``efs:DescribeFileSystems``) in the region has
+     ``Encrypted=True``.
+  3. local_storage_encrypted:    Every ``pending``/``running`` EC2 instance
      whose instance type provides local instance store enforces hardware
      encryption (``InstanceStorageInfo.EncryptionSupport == "required"``,
-     i.e. Nitro NVMe SSD encryption via ``ec2:DescribeInstanceTypes``).
+     i.e. Nitro NVMe SSD encryption via ``ec2:DescribeInstances`` and
+     ``ec2:DescribeInstanceTypes``).
+
+Required read-only IAM permissions:
+    ``ec2:GetEbsEncryptionByDefault``, ``ec2:DescribeVolumes``,
+    ``ec2:DescribeInstances``, ``ec2:DescribeInstanceTypes``,
+    ``efs:DescribeFileSystems``.
 
 Usage:
     python at_rest_encryption_test.py --region us-west-2
@@ -38,6 +45,7 @@ import argparse
 import json
 import os
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -47,16 +55,15 @@ import boto3
 from botocore.exceptions import ClientError
 from common.errors import handle_aws_errors
 
-MAX_RESOURCES_PER_SERVICE = 25
+
+def _error_code(exc: ClientError) -> str:
+    """Return a concise AWS error code for JSON diagnostics."""
+    return str(exc.response.get("Error", {}).get("Code") or "ClientError")
 
 
-def _paginate(client: Any, operation: str, **kwargs: Any) -> list[dict[str, Any]]:
-    """Return all pages for a boto3 operation, falling back to a single call."""
-    try:
-        paginator = client.get_paginator(operation)
-    except Exception:
-        return [getattr(client, operation)(**kwargs)]
-    return list(paginator.paginate(**kwargs))
+def _paginate(client: Any, operation: str, **kwargs: Any) -> Iterator[dict[str, Any]]:
+    """Yield every page for a boto3 operation via its paginator."""
+    yield from client.get_paginator(operation).paginate(**kwargs)
 
 
 def _check_default_encryption(ec2: Any) -> dict[str, Any]:
@@ -64,41 +71,81 @@ def _check_default_encryption(ec2: Any) -> dict[str, Any]:
     try:
         enabled = bool(ec2.get_ebs_encryption_by_default().get("EbsEncryptionByDefault"))
     except ClientError as e:
-        return {"passed": False, "error": f"ec2:GetEbsEncryptionByDefault failed: {e}"}
+        print(f"[SEC20-01] ec2:GetEbsEncryptionByDefault failed: {e}", file=sys.stderr)
+        return {"passed": False, "error": f"ec2:GetEbsEncryptionByDefault failed ({_error_code(e)})"}
     if enabled:
         return {"passed": True, "message": "EBS encryption by default is enabled"}
     return {"passed": False, "error": "EBS encryption by default is disabled"}
 
 
-def _check_network_storage(ec2: Any) -> tuple[dict[str, Any], int, int]:
-    """Inspect sampled EBS volumes and return (test_result, inspected, unencrypted)."""
-    inspected = 0
-    unencrypted_ids: list[str] = []
+def _check_network_storage(ec2: Any, efs: Any) -> tuple[dict[str, Any], int, int]:
+    """Inspect all EBS volumes and EFS file systems in the region."""
+    ebs_inspected = 0
+    ebs_unencrypted_ids: list[str] = []
     try:
         for page in _paginate(ec2, "describe_volumes"):
             for volume in page.get("Volumes", []):
-                if inspected >= MAX_RESOURCES_PER_SERVICE:
-                    break
-                inspected += 1
+                ebs_inspected += 1
                 if volume.get("Encrypted") is not True:
-                    unencrypted_ids.append(volume.get("VolumeId", "<unknown-volume>"))
-            if inspected >= MAX_RESOURCES_PER_SERVICE:
-                break
+                    ebs_unencrypted_ids.append(volume.get("VolumeId", "<unknown-volume>"))
     except ClientError as e:
-        return {"passed": False, "error": f"ec2:DescribeVolumes failed: {e}"}, inspected, len(unencrypted_ids)
-
-    if unencrypted_ids:
+        print(f"[SEC20-01] ec2:DescribeVolumes failed: {e}", file=sys.stderr)
         return (
-            {
-                "passed": False,
-                "error": f"{len(unencrypted_ids)}/{inspected} sampled EBS volume(s) unencrypted: {unencrypted_ids}",
-            },
-            inspected,
-            len(unencrypted_ids),
+            {"passed": False, "error": f"ec2:DescribeVolumes failed ({_error_code(e)})"},
+            ebs_inspected,
+            len(ebs_unencrypted_ids),
         )
-    if inspected == 0:
-        return {"passed": True, "message": "No EBS volumes present in region"}, 0, 0
-    return {"passed": True, "message": f"{inspected}/{inspected} sampled EBS volume(s) encrypted"}, inspected, 0
+
+    efs_inspected = 0
+    efs_unencrypted_ids: list[str] = []
+    try:
+        for page in _paginate(efs, "describe_file_systems"):
+            for fs in page.get("FileSystems", []):
+                efs_inspected += 1
+                if fs.get("Encrypted") is not True:
+                    efs_unencrypted_ids.append(fs.get("FileSystemId", "<unknown-fs>"))
+    except ClientError as e:
+        print(f"[SEC20-01] efs:DescribeFileSystems failed: {e}", file=sys.stderr)
+        total_inspected = ebs_inspected + efs_inspected
+        total_unencrypted = len(ebs_unencrypted_ids) + len(efs_unencrypted_ids)
+        return (
+            {"passed": False, "error": f"efs:DescribeFileSystems failed ({_error_code(e)})"},
+            total_inspected,
+            total_unencrypted,
+        )
+
+    total_inspected = ebs_inspected + efs_inspected
+    total_unencrypted = len(ebs_unencrypted_ids) + len(efs_unencrypted_ids)
+
+    if total_unencrypted:
+        if ebs_unencrypted_ids:
+            print(f"[SEC20-01] Unencrypted EBS volumes: {ebs_unencrypted_ids}", file=sys.stderr)
+        if efs_unencrypted_ids:
+            print(f"[SEC20-01] Unencrypted EFS file systems: {efs_unencrypted_ids}", file=sys.stderr)
+        parts = []
+        if ebs_unencrypted_ids:
+            parts.append(f"{len(ebs_unencrypted_ids)}/{ebs_inspected} EBS volume(s)")
+        if efs_unencrypted_ids:
+            parts.append(f"{len(efs_unencrypted_ids)}/{efs_inspected} EFS file system(s)")
+        return (
+            {"passed": False, "error": f"Unencrypted network storage found: {', '.join(parts)}"},
+            total_inspected,
+            total_unencrypted,
+        )
+
+    if total_inspected == 0:
+        return {"passed": True, "message": "No EBS volumes or EFS file systems present in region"}, 0, 0
+    return (
+        {
+            "passed": True,
+            "message": (
+                f"{ebs_inspected}/{ebs_inspected} EBS volume(s) and "
+                f"{efs_inspected}/{efs_inspected} EFS file system(s) encrypted"
+            ),
+        },
+        total_inspected,
+        0,
+    )
 
 
 def _describe_instance_type_storage(ec2: Any, instance_types: list[str]) -> dict[str, dict[str, Any]]:
@@ -129,7 +176,8 @@ def _check_local_storage(ec2: Any) -> tuple[dict[str, Any], int, int]:
     Only ``pending`` and ``running`` instances are inspected because stopped
     EC2 instances are not placed on a host and have no ephemeral local
     instance-store storage at rest (their EBS volumes are verified by
-    ``network_storage_encrypted``).
+    ``network_storage_encrypted``). Only instances with local instance store
+    count toward ``resources_inspected``.
     """
     instances: list[tuple[str, str, str]] = []
     filters = [{"Name": "instance-state-name", "Values": ["pending", "running"]}]
@@ -137,8 +185,6 @@ def _check_local_storage(ec2: Any) -> tuple[dict[str, Any], int, int]:
         for page in _paginate(ec2, "describe_instances", Filters=filters):
             for reservation in page.get("Reservations", []):
                 for instance in reservation.get("Instances", []):
-                    if len(instances) >= MAX_RESOURCES_PER_SERVICE:
-                        break
                     instances.append(
                         (
                             instance.get("InstanceId", "<unknown-instance>"),
@@ -146,95 +192,111 @@ def _check_local_storage(ec2: Any) -> tuple[dict[str, Any], int, int]:
                             instance.get("RootDeviceType", ""),
                         )
                     )
-                if len(instances) >= MAX_RESOURCES_PER_SERVICE:
-                    break
-            if len(instances) >= MAX_RESOURCES_PER_SERVICE:
-                break
     except ClientError as e:
-        return {"passed": False, "error": f"ec2:DescribeInstances failed: {e}"}, 0, 0
+        print(f"[SEC20-01] ec2:DescribeInstances failed: {e}", file=sys.stderr)
+        return {"passed": False, "error": f"ec2:DescribeInstances failed ({_error_code(e)})"}, 0, 0
 
     if not instances:
-        return {"passed": True, "message": "No running EC2 instances with local instance store in region"}, 0, 0
+        return {"passed": True, "message": "No running EC2 instances in region"}, 0, 0
 
     unique_types = sorted({itype for _, itype, _ in instances if itype})
     try:
         type_meta = _describe_instance_type_storage(ec2, unique_types) if unique_types else {}
     except ClientError as e:
-        return {"passed": False, "error": f"ec2:DescribeInstanceTypes failed: {e}"}, len(instances), 0
+        print(f"[SEC20-01] ec2:DescribeInstanceTypes failed: {e}", file=sys.stderr)
+        return {"passed": False, "error": f"ec2:DescribeInstanceTypes failed ({_error_code(e)})"}, 0, 0
 
-    unencrypted_instances: list[str] = []
-    unverifiable_instances: list[str] = []
+    unencrypted_details: list[str] = []
+    unverifiable_details: list[str] = []
     encrypted_local_count = 0
+    ebs_only_count = 0
+
     for instance_id, itype, root_device_type in instances:
         info = type_meta.get(itype)
         if not info:
             if root_device_type == "instance-store":
-                unencrypted_instances.append(f"{instance_id}({itype or 'unknown'}: instance-store root)")
+                unencrypted_details.append(f"{instance_id}({itype or 'unknown'}: instance-store root)")
             else:
-                unverifiable_instances.append(f"{instance_id}({itype or 'unknown'})")
+                unverifiable_details.append(f"{instance_id}({itype or 'unknown'}: missing catalog metadata)")
             continue
-        if not info.get("InstanceStorageSupported", False):
-            continue
-        storage_info = info.get("InstanceStorageInfo") or {}
-        if storage_info.get("EncryptionSupport") == "required":
-            encrypted_local_count += 1
-        else:
-            support = storage_info.get("EncryptionSupport", "unknown")
-            unencrypted_instances.append(f"{instance_id}({itype}: EncryptionSupport={support})")
 
-    if unencrypted_instances:
+        storage_supported = info.get("InstanceStorageSupported")
+        if storage_supported is False:
+            ebs_only_count += 1
+            continue
+        if storage_supported is not True:
+            if root_device_type == "instance-store":
+                unencrypted_details.append(f"{instance_id}({itype}: missing InstanceStorageSupported)")
+            else:
+                unverifiable_details.append(f"{instance_id}({itype}: missing InstanceStorageSupported)")
+            continue
+
+        storage_info = info.get("InstanceStorageInfo")
+        encryption_support = storage_info.get("EncryptionSupport") if isinstance(storage_info, dict) else None
+        if encryption_support == "required":
+            encrypted_local_count += 1
+        elif encryption_support is None:
+            unverifiable_details.append(f"{instance_id}({itype}: missing EncryptionSupport)")
+        else:
+            unencrypted_details.append(f"{instance_id}({itype}: EncryptionSupport={encryption_support})")
+
+    local_inspected = encrypted_local_count + len(unencrypted_details)
+
+    if unencrypted_details:
+        print(f"[SEC20-01] Local storage lacking mandatory encryption: {unencrypted_details}", file=sys.stderr)
         return (
             {
                 "passed": False,
                 "error": (
-                    f"{len(unencrypted_instances)}/{len(instances)} sampled instance(s) lack mandatory "
-                    f"local storage encryption: {unencrypted_instances}"
+                    f"{len(unencrypted_details)} running instance(s) with local storage lack mandatory "
+                    f"hardware encryption"
                 ),
             },
-            len(instances),
-            len(unencrypted_instances),
+            local_inspected,
+            len(unencrypted_details),
         )
-    if unverifiable_instances:
+    if unverifiable_details:
+        print(f"[SEC20-01] Unverifiable local storage metadata: {unverifiable_details}", file=sys.stderr)
         return (
             {
                 "passed": False,
                 "skipped": True,
                 "skip_reason": (
-                    f"AWS DescribeInstanceTypes returned no catalog metadata for retired/unknown "
-                    f"running instance type(s): {unverifiable_instances}"
+                    f"{len(unverifiable_details)} running instance(s) have missing/retired instance-type "
+                    f"local storage metadata"
                 ),
             },
-            len(instances),
+            local_inspected,
             0,
         )
     return (
         {
             "passed": True,
             "message": (
-                f"{len(instances)} running instance(s) verified "
+                f"{len(instances)} running instance(s) checked "
                 f"({encrypted_local_count} with hardware-encrypted NVMe instance store, "
-                f"{len(instances) - encrypted_local_count} EBS-only)"
+                f"{ebs_only_count} EBS-only)"
             ),
         },
-        len(instances),
+        local_inspected,
         0,
     )
 
 
-def _run_at_rest_encryption_test(ec2: Any) -> dict[str, Any]:
-    """Run SEC20-01 at-rest encryption checks with an injected EC2 client."""
+def _run_at_rest_encryption_test(ec2: Any, efs: Any) -> dict[str, Any]:
+    """Run SEC20-01 at-rest encryption checks with injected EC2 and EFS clients."""
     default_enc = _check_default_encryption(ec2)
-    net_result, volumes_inspected, volumes_unencrypted = _check_network_storage(ec2)
-    local_result, instances_inspected, instances_unencrypted = _check_local_storage(ec2)
+    net_result, net_inspected, net_unencrypted = _check_network_storage(ec2, efs)
+    local_result, local_inspected, local_unencrypted = _check_local_storage(ec2)
 
-    resources_inspected = volumes_inspected + instances_inspected
-    unencrypted_resources = volumes_unencrypted + instances_unencrypted
+    resources_inspected = net_inspected + local_inspected
+    unencrypted_resources = net_unencrypted + local_unencrypted
     tests = {
         "default_encryption_enabled": default_enc,
         "network_storage_encrypted": net_result,
         "local_storage_encrypted": local_result,
     }
-    all_ok = all(t.get("passed") or t.get("skipped") for t in tests.values())
+    all_ok = unencrypted_resources == 0 and all(t.get("passed") or t.get("skipped") for t in tests.values())
 
     result: dict[str, Any] = {
         "success": all_ok,
@@ -247,7 +309,7 @@ def _run_at_rest_encryption_test(ec2: Any) -> dict[str, Any]:
 
     if all_ok and resources_inspected == 0:
         result["skipped"] = True
-        result["skip_reason"] = "No EBS volumes or EC2 instances found in region to inspect"
+        result["skip_reason"] = "No EBS volumes, EFS file systems, or local instance-store resources found in region"
 
     return result
 
@@ -260,7 +322,8 @@ def main() -> int:
     args = parser.parse_args()
 
     ec2 = boto3.client("ec2", region_name=args.region)
-    result = _run_at_rest_encryption_test(ec2)
+    efs = boto3.client("efs", region_name=args.region)
+    result = _run_at_rest_encryption_test(ec2, efs)
 
     print(json.dumps(result, indent=2))
     return 0 if result["success"] else 1

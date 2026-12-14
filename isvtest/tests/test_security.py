@@ -1301,3 +1301,23 @@ class TestAtRestEncryptionCheck:
         }
         with pytest.raises(pytest.skip.Exception, match="local NVMe surface unavailable"):
             AtRestEncryptionCheck(config=_at_rest_encryption_config(tests)).execute()
+
+    def test_skipped_subtest_does_not_mask_failed_subtest(self) -> None:
+        """Fail closed when one subtest fails even if another required subtest is skipped."""
+        tests = {
+            "default_encryption_enabled": {"passed": True},
+            "network_storage_encrypted": {"passed": False, "error": "unencrypted EFS"},
+            "local_storage_encrypted": {"skipped": True, "skip_reason": "retired instance type"},
+        }
+        result = AtRestEncryptionCheck(config=_at_rest_encryption_config(tests)).execute()
+
+        assert result["passed"] is False
+        assert "network_storage_encrypted" in result["error"]
+
+    @pytest.mark.parametrize("bad_output", [None, [], "invalid"])
+    def test_non_dict_step_output_fails_cleanly(self, bad_output: Any) -> None:
+        """Fail with a clear contract error instead of raising when step_output is not a dict."""
+        result = AtRestEncryptionCheck(config={"step_output": bad_output}).execute()
+
+        assert result["passed"] is False
+        assert "JSON object" in result["error"]

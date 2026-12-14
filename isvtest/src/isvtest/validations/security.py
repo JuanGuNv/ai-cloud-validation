@@ -1037,14 +1037,9 @@ class AtRestEncryptionCheck(BaseValidation):
 
     def run(self) -> None:
         """Validate required at-rest encryption results from step output."""
-        step_output = self.config.get("step_output", {})
-        if step_output.get("skipped") is True:
-            pytest.skip(step_output.get("skip_reason") or "At-rest encryption validation skipped")
-
-        # Checked before the required tests so a skipped entry cannot hide unencrypted storage.
-        unencrypted = step_output.get("unencrypted_resources")
-        if type(unencrypted) is int and unencrypted != 0:
-            self.set_failed(f"At-rest encryption found {unencrypted} unencrypted storage resource(s)")
+        step_output = self.config.get("step_output")
+        if not isinstance(step_output, dict):
+            self.set_failed("At-rest encryption output must be a JSON object")
             return
 
         required = [
@@ -1052,6 +1047,13 @@ class AtRestEncryptionCheck(BaseValidation):
             "network_storage_encrypted",
             "local_storage_encrypted",
         ]
+
+        # Checked before check_required_tests so a skipped subtest cannot mask unencrypted storage.
+        unencrypted = step_output.get("unencrypted_resources")
+        if type(unencrypted) is int and unencrypted != 0:
+            self.set_failed(f"At-rest encryption found {unencrypted} unencrypted storage resource(s)")
+            return
+
         if not check_required_tests(self, required, "At-rest encryption tests failed"):
             return
 
