@@ -1048,17 +1048,17 @@ class AtRestEncryptionCheck(BaseValidation):
             "local_storage_encrypted",
         ]
 
-        # Checked before check_required_tests so a skipped subtest cannot mask unencrypted storage.
+        # Checked before check_required_tests so a skipped subtest cannot mask
+        # unencrypted storage or a malformed counter.
         unencrypted = step_output.get("unencrypted_resources")
-        if type(unencrypted) is int and unencrypted != 0:
+        if type(unencrypted) is not int:
+            self.set_failed("At-rest encryption output missing integer 'unencrypted_resources'")
+            return
+        if unencrypted != 0:
             self.set_failed(f"At-rest encryption found {unencrypted} unencrypted storage resource(s)")
             return
 
         if not check_required_tests(self, required, "At-rest encryption tests failed"):
-            return
-
-        if type(unencrypted) is not int:
-            self.set_failed("At-rest encryption output missing integer 'unencrypted_resources'")
             return
 
         inspected = step_output.get("resources_inspected")

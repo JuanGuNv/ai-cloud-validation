@@ -49,10 +49,11 @@ def test_provider_template_contract(demo: bool) -> None:
         check=False,
     )
     output = json.loads(result.stdout)
-    check = AtRestEncryptionCheck(config={**wiring, "step_output": output})
-    check.run()
-    assert check.passed is demo
+    outcome = AtRestEncryptionCheck(config={**wiring, "step_output": output}).execute()
+    assert outcome["passed"] is demo
     assert result.returncode == (0 if demo else 1)
     if not demo:
         assert output["resources_inspected"] == 0
         assert "Not implemented" in output["error"]
+        assert "Not implemented" in outcome["error"]
+        assert "test not found" not in outcome["error"]

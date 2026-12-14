@@ -24,8 +24,8 @@ scope):
   1. default_encryption_enabled: Regional EBS encryption-by-default is enabled
      (``ec2:GetEbsEncryptionByDefault``).
   2. network_storage_encrypted:  Every EBS volume (``ec2:DescribeVolumes``) and
-     every EFS file system (``efs:DescribeFileSystems``) in the region has
-     ``Encrypted=True``.
+     every EFS file system (``elasticfilesystem:DescribeFileSystems``) in the
+     region has ``Encrypted=True``.
   3. local_storage_encrypted:    Every ``pending``/``running`` EC2 instance
      whose instance type provides local instance store enforces hardware
      encryption (``InstanceStorageInfo.EncryptionSupport == "required"``,
@@ -35,7 +35,7 @@ scope):
 Required read-only IAM permissions:
     ``ec2:GetEbsEncryptionByDefault``, ``ec2:DescribeVolumes``,
     ``ec2:DescribeInstances``, ``ec2:DescribeInstanceTypes``,
-    ``efs:DescribeFileSystems``.
+    ``elasticfilesystem:DescribeFileSystems``.
 
 Usage:
     python at_rest_encryption_test.py --region us-west-2

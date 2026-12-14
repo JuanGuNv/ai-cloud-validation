@@ -1279,13 +1279,25 @@ class TestAtRestEncryptionCheck:
         assert result["passed"] is False
         assert "resources_inspected" in result["error"]
 
-    @pytest.mark.parametrize("bad_value", [False, "0", None])
+    @pytest.mark.parametrize("bad_value", [False, True, "0", None])
     def test_invalid_unencrypted_resources_type_fails(self, bad_value: Any) -> None:
-        """Fail when unencrypted_resources is not an integer."""
+        """Fail when unencrypted_resources is not an integer, even if a subtest is skipped."""
         result = AtRestEncryptionCheck(config=_at_rest_encryption_config(unencrypted_resources=bad_value)).execute()
 
         assert result["passed"] is False
         assert "unencrypted_resources" in result["error"]
+
+        tests = {
+            "default_encryption_enabled": {"passed": True},
+            "network_storage_encrypted": {"passed": True},
+            "local_storage_encrypted": {"skipped": True, "skip_reason": "local NVMe surface unavailable"},
+        }
+        skipped_result = AtRestEncryptionCheck(
+            config=_at_rest_encryption_config(tests, unencrypted_resources=bad_value)
+        ).execute()
+
+        assert skipped_result["passed"] is False
+        assert "unencrypted_resources" in skipped_result["error"]
 
     def test_skips_when_step_or_subtest_marked_skipped(self) -> None:
         """Skip when top-level step or a required subtest emits a structured skip."""
