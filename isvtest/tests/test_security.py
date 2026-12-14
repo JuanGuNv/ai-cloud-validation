@@ -1270,6 +1270,23 @@ class TestAtRestEncryptionCheck:
 
         assert result["passed"] is False
         assert "2 unencrypted storage resource(s)" in result["error"]
+        assert [s["name"] for s in result["subtests"]] == REQUIRED_AT_REST_ENCRYPTION_TESTS
+
+    def test_unencrypted_failure_still_reports_all_subtests(self) -> None:
+        """Report per-subtest pass/fail outcomes when unencrypted storage fails the check."""
+        tests = {
+            "default_encryption_enabled": {"passed": True, "message": "EBS default encryption enabled"},
+            "network_storage_encrypted": {"passed": False, "error": "1/2 EFS file system(s) unencrypted"},
+            "local_storage_encrypted": {"passed": True, "message": "local NVMe encrypted"},
+        }
+        result = AtRestEncryptionCheck(config=_at_rest_encryption_config(tests, unencrypted_resources=1)).execute()
+
+        assert result["passed"] is False
+        assert "network_storage_encrypted" in result["error"]
+        by_name = {s["name"]: s for s in result["subtests"]}
+        assert by_name["default_encryption_enabled"]["passed"] is True
+        assert by_name["network_storage_encrypted"]["passed"] is False
+        assert by_name["local_storage_encrypted"]["passed"] is True
 
     @pytest.mark.parametrize("bad_value", [0, -1, True, "4", None])
     def test_invalid_resources_inspected_fails(self, bad_value: Any) -> None:

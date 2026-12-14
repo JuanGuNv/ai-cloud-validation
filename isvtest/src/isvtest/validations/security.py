@@ -1047,9 +1047,15 @@ class AtRestEncryptionCheck(BaseValidation):
             "network_storage_encrypted",
             "local_storage_encrypted",
         ]
+        skip_exc: BaseException | None = None
+        try:
+            if not check_required_tests(self, required, "At-rest encryption tests failed"):
+                return
+        except pytest.skip.Exception as exc:
+            skip_exc = exc
 
-        # Checked before check_required_tests so a skipped subtest cannot mask
-        # unencrypted storage or a malformed counter.
+        # Checked before propagating a subtest skip so a skip cannot mask
+        # unencrypted storage or a malformed counter, while still reporting subtests.
         unencrypted = step_output.get("unencrypted_resources")
         if type(unencrypted) is not int:
             self.set_failed("At-rest encryption output missing integer 'unencrypted_resources'")
@@ -1058,8 +1064,8 @@ class AtRestEncryptionCheck(BaseValidation):
             self.set_failed(f"At-rest encryption found {unencrypted} unencrypted storage resource(s)")
             return
 
-        if not check_required_tests(self, required, "At-rest encryption tests failed"):
-            return
+        if skip_exc is not None:
+            raise skip_exc
 
         inspected = step_output.get("resources_inspected")
         if type(inspected) is not int or inspected < 1:
