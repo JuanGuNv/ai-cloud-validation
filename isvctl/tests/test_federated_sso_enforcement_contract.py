@@ -49,9 +49,8 @@ def test_provider_template_contract(demo: bool) -> None:
         check=False,
     )
     output = json.loads(result.stdout)
-    check = FederatedSsoEnforcementCheck(config={**wiring, "step_output": output})
-    check.run()
-    assert check.passed is demo
+    outcome = FederatedSsoEnforcementCheck(config={**wiring, "step_output": output}).execute()
+    assert outcome["passed"] is demo
     assert result.returncode == (0 if demo else 1)
     if demo:
         for check_name in ("local_password_login_blocked", "non_federated_access_blocked"):
@@ -62,3 +61,5 @@ def test_provider_template_contract(demo: bool) -> None:
         assert output["tests"]["local_password_login_blocked"]["probes"] == []
         assert output["tests"]["non_federated_access_blocked"]["probes"] == []
         assert "Not implemented" in output["error"]
+        assert "Not implemented" in outcome["error"]
+        assert "test not found" not in outcome["error"]

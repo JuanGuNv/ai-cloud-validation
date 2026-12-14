@@ -126,7 +126,10 @@ def main() -> int:
         }
         result["success"] = True
     else:
-        result["error"] = "Not implemented - replace with your platform's federated SSO enforcement test"
+        error = "Not implemented - replace with your platform's federated SSO enforcement test"
+        result["error"] = error
+        for subtest in result["tests"].values():
+            subtest["error"] = error
 
     print(json.dumps(result, indent=2))
     return 0 if result["success"] else 1

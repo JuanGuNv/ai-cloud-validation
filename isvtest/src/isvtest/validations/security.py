@@ -1090,13 +1090,23 @@ class FederatedSsoEnforcementCheck(BaseValidation):
             "federated_login_allowed",
             *self.PROBE_BOUND_TESTS,
         ]
-        if not check_required_tests(self, required, "Federated SSO enforcement tests failed"):
-            return
+        skip_exc: BaseException | None = None
+        try:
+            if not check_required_tests(self, required, "Federated SSO enforcement tests failed"):
+                return
+        except pytest.skip.Exception as exc:
+            skip_exc = exc
 
         tests = step_output.get("tests", {})
         for check_name in self.PROBE_BOUND_TESTS:
-            if not self._validate_interface_probes(check_name, tests[check_name]):
+            entry = tests[check_name]
+            if entry.get("skipped") is True:
+                continue
+            if not self._validate_interface_probes(check_name, entry):
                 return
+
+        if skip_exc is not None:
+            raise skip_exc
 
         self.set_passed(
             f"Federated SSO enforcement verified across {', '.join(sorted(self.REQUIRED_INTERFACES))} interfaces"

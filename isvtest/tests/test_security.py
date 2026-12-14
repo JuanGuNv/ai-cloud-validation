@@ -1337,6 +1337,22 @@ class TestFederatedSsoEnforcementCheck:
         assert result["passed"] is False
         assert "local_password_login_blocked" in result["error"]
 
+    def test_skipped_subtest_does_not_mask_failed_interface_probe(self) -> None:
+        """Fail closed when an available interface probe fails even if another subtest is skipped."""
+        cfg = _federated_sso_config()
+        cfg["step_output"]["tests"]["sso_enforcement_enabled"] = {
+            "skipped": True,
+            "skip_reason": "policy read endpoint unavailable",
+        }
+        probes = _federated_sso_probes()
+        probes[2]["passed"] = False
+        cfg["step_output"]["tests"]["local_password_login_blocked"]["probes"] = probes
+        result = FederatedSsoEnforcementCheck(config=cfg).execute()
+
+        assert result["passed"] is False
+        assert "local_password_login_blocked" in result["error"]
+        assert "api" in result["error"]
+
     @pytest.mark.parametrize("bad_output", [None, [], "invalid"])
     def test_non_dict_step_output_fails_cleanly(self, bad_output: Any) -> None:
         """Fail with a clear contract error instead of raising when step_output is not a dict."""
