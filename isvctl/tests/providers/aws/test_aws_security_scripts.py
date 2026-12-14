@@ -5120,3 +5120,169 @@ def test_teardown_cleanup_owned_iam_server_certs_retries_delete_conflict(
     assert errors == []
     assert delete_attempts == 3
     assert deleted == ["isv-sec13-test-aaaa1111"]
+
+
+class FakeAtRestEc2:
+    """Fake EC2 client for SEC20-01 at-rest encryption tests."""
+
+    def __init__(
+        self,
+        *,
+        default_encrypted: bool = True,
+        volumes: list[dict[str, Any]] | None = None,
+        instances: list[dict[str, Any]] | None = None,
+        instance_types: list[dict[str, Any]] | None = None,
+        errors: dict[str, ClientError] | None = None,
+    ) -> None:
+        """Store fake default-encryption, volume, instance, and instance-type fixtures."""
+        self.default_encrypted = default_encrypted
+        self.volumes = volumes or []
+        self.instances = instances or []
+        self.instance_types = instance_types or []
+        self.errors = errors or {}
+
+    def get_ebs_encryption_by_default(self) -> dict[str, bool]:
+        """Return fake EBS default encryption flag."""
+        if "get_ebs_encryption_by_default" in self.errors:
+            raise self.errors["get_ebs_encryption_by_default"]
+        return {"EbsEncryptionByDefault": self.default_encrypted}
+
+    def describe_volumes(self, **_kwargs: Any) -> dict[str, list[dict[str, Any]]]:
+        """Return fake EBS volumes."""
+        if "describe_volumes" in self.errors:
+            raise self.errors["describe_volumes"]
+        return {"Volumes": self.volumes}
+
+    def describe_instances(self, **_kwargs: Any) -> dict[str, list[dict[str, Any]]]:
+        """Return fake EC2 instances."""
+        if "describe_instances" in self.errors:
+            raise self.errors["describe_instances"]
+        return {"Reservations": [{"Instances": self.instances}]} if self.instances else {"Reservations": []}
+
+    def describe_instance_types(
+        self,
+        InstanceTypes: list[str] | None = None,
+        Filters: list[dict[str, Any]] | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Return fake EC2 instance-type metadata matching the requested names or filters."""
+        if "describe_instance_types" in self.errors:
+            raise self.errors["describe_instance_types"]
+        wanted: set[str] = set(InstanceTypes or [])
+        for flt in Filters or []:
+            if flt.get("Name") == "instance-type":
+                wanted.update(flt.get("Values", []))
+        return {"InstanceTypes": [item for item in self.instance_types if item.get("InstanceType") in wanted]}
+
+
+def test_at_rest_encryption_passes_when_default_ebs_and_nitro_nvme_encrypted() -> None:
+    """SEC20-01 passes when default encryption is on and all sampled volumes/instances comply."""
+    module = _load_security_script("at_rest_encryption_test.py")
+    ec2 = FakeAtRestEc2(
+        default_encrypted=True,
+        volumes=[{"VolumeId": "vol-1", "Encrypted": True}],
+        instances=[
+            {"InstanceId": "i-ebs", "InstanceType": "m6i.large"},
+            {"InstanceId": "i-nvme", "InstanceType": "p5.48xlarge"},
+        ],
+        instance_types=[
+            {"InstanceType": "m6i.large", "InstanceStorageSupported": False},
+            {
+                "InstanceType": "p5.48xlarge",
+                "InstanceStorageSupported": True,
+                "InstanceStorageInfo": {"EncryptionSupport": "required"},
+            },
+        ],
+    )
+
+    result = module._run_at_rest_encryption_test(ec2)
+
+    assert result["success"] is True
+    assert result["resources_inspected"] == 3
+    assert result["unencrypted_resources"] == 0
+    assert result["tests"]["default_encryption_enabled"]["passed"] is True
+    assert result["tests"]["network_storage_encrypted"]["passed"] is True
+    assert result["tests"]["local_storage_encrypted"]["passed"] is True
+
+
+def test_at_rest_encryption_fails_when_default_disabled_or_volume_or_local_unencrypted() -> None:
+    """SEC20-01 reports unencrypted EBS volumes and legacy unencrypted instance-store types."""
+    module = _load_security_script("at_rest_encryption_test.py")
+    ec2 = FakeAtRestEc2(
+        default_encrypted=False,
+        volumes=[
+            {"VolumeId": "vol-enc", "Encrypted": True},
+            {"VolumeId": "vol-plain", "Encrypted": False},
+        ],
+        instances=[{"InstanceId": "i-legacy", "InstanceType": "m3.medium"}],
+        instance_types=[
+            {
+                "InstanceType": "m3.medium",
+                "InstanceStorageSupported": True,
+                "InstanceStorageInfo": {"EncryptionSupport": "unsupported"},
+            }
+        ],
+    )
+
+    result = module._run_at_rest_encryption_test(ec2)
+
+    assert result["success"] is False
+    assert result["resources_inspected"] == 3
+    assert result["unencrypted_resources"] == 2
+    assert result["tests"]["default_encryption_enabled"]["passed"] is False
+    assert result["tests"]["network_storage_encrypted"]["passed"] is False
+    assert "vol-plain" in result["tests"]["network_storage_encrypted"]["error"]
+    assert result["tests"]["local_storage_encrypted"]["passed"] is False
+    assert "i-legacy" in result["tests"]["local_storage_encrypted"]["error"]
+
+
+def test_at_rest_encryption_skips_local_subtest_for_retired_ebs_root_instance_type() -> None:
+    """SEC20-01 skips local_storage_encrypted instead of crashing when a running type is retired."""
+    module = _load_security_script("at_rest_encryption_test.py")
+    ec2 = FakeAtRestEc2(
+        default_encrypted=True,
+        volumes=[{"VolumeId": "vol-1", "Encrypted": True}],
+        instances=[
+            {"InstanceId": "i-retired", "InstanceType": "p3.2xlarge", "RootDeviceType": "ebs"},
+            {"InstanceId": "i-modern", "InstanceType": "m6i.large", "RootDeviceType": "ebs"},
+        ],
+        instance_types=[{"InstanceType": "m6i.large", "InstanceStorageSupported": False}],
+    )
+
+    result = module._run_at_rest_encryption_test(ec2)
+
+    assert result["success"] is True
+    assert result["unencrypted_resources"] == 0
+    assert result["tests"]["default_encryption_enabled"]["passed"] is True
+    assert result["tests"]["network_storage_encrypted"]["passed"] is True
+    assert result["tests"]["local_storage_encrypted"]["skipped"] is True
+    assert "p3.2xlarge" in result["tests"]["local_storage_encrypted"]["skip_reason"]
+
+
+def test_at_rest_encryption_skips_when_region_has_no_storage_resources() -> None:
+    """SEC20-01 emits a structured skip when default encryption is on but no volumes/instances exist."""
+    module = _load_security_script("at_rest_encryption_test.py")
+    ec2 = FakeAtRestEc2(default_encrypted=True, volumes=[], instances=[])
+
+    result = module._run_at_rest_encryption_test(ec2)
+
+    assert result["skipped"] is True
+    assert result["resources_inspected"] == 0
+
+
+def test_at_rest_encryption_reports_client_errors() -> None:
+    """SEC20-01 fails cleanly when EC2 read APIs raise ClientError."""
+    module = _load_security_script("at_rest_encryption_test.py")
+    ec2 = FakeAtRestEc2(
+        errors={
+            "get_ebs_encryption_by_default": _client_error("GetEbsEncryptionByDefault"),
+            "describe_volumes": _client_error("DescribeVolumes"),
+            "describe_instances": _client_error("DescribeInstances"),
+        }
+    )
+
+    result = module._run_at_rest_encryption_test(ec2)
+
+    assert result["success"] is False
+    assert result["tests"]["default_encryption_enabled"]["passed"] is False
+    assert result["tests"]["network_storage_encrypted"]["passed"] is False
+    assert result["tests"]["local_storage_encrypted"]["passed"] is False
