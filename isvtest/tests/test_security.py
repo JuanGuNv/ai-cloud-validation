@@ -29,6 +29,7 @@ from isvtest.validations.security import (
     CentralizedKmsCheck,
     CertRotationCycleCheck,
     CustomerManagedKeyCheck,
+    FederatedSsoEnforcementCheck,
     InsecureProtocolsCheck,
     KmsEncryptionOptionCheck,
     LeastPrivilegePolicyCheck,
@@ -1199,3 +1200,103 @@ class TestMutualTlsCheck:
         }
         with pytest.raises(pytest.skip.Exception, match="No SEC13-01 endpoints configured"):
             MutualTlsCheck(config={"step_output": step_output}).execute()
+
+
+REQUIRED_FEDERATED_SSO_TESTS = [
+    "sso_enforcement_enabled",
+    "federated_login_allowed",
+    "local_password_login_blocked",
+    "non_federated_access_blocked",
+]
+
+
+def _federated_sso_config(
+    tests: dict[str, dict[str, Any]] | None = None,
+    *,
+    enforced_interfaces: Any = None,
+) -> dict[str, Any]:
+    """Build a FederatedSsoEnforcementCheck validation config."""
+    default_tests = {name: {"passed": True, "message": f"{name} ok"} for name in REQUIRED_FEDERATED_SSO_TESTS}
+    interfaces = ["ui", "cli", "api", "admin"] if enforced_interfaces is None else enforced_interfaces
+    return {
+        "step_output": {
+            "success": True,
+            "platform": "security",
+            "test_name": "federated_sso_enforcement",
+            "enforced_interfaces": interfaces,
+            "tests": tests if tests is not None else default_tests,
+        },
+    }
+
+
+class TestFederatedSsoEnforcementCheck:
+    """Tests for SEC26-01 federated SSO enforcement validation."""
+
+    def test_all_required_tests_and_interfaces_pass(self) -> None:
+        """Pass when all behavioral subtests pass and all four required interfaces are covered."""
+        result = FederatedSsoEnforcementCheck(config=_federated_sso_config()).execute()
+
+        assert result["passed"] is True
+        assert "admin, api, cli, ui" in result["output"]
+
+    def test_interface_matching_is_case_insensitive(self) -> None:
+        """Normalize interface names before verifying coverage."""
+        result = FederatedSsoEnforcementCheck(
+            config=_federated_sso_config(enforced_interfaces=["UI", "CLI", "API", "Admin"])
+        ).execute()
+
+        assert result["passed"] is True
+
+    def test_failed_subtest_reports_contract_key(self) -> None:
+        """Fail naming the contract key when any subtest fails."""
+        tests = {name: {"passed": True} for name in REQUIRED_FEDERATED_SSO_TESTS}
+        tests["local_password_login_blocked"] = {"passed": False, "error": "local password login succeeded"}
+        result = FederatedSsoEnforcementCheck(config=_federated_sso_config(tests)).execute()
+
+        assert result["passed"] is False
+        assert "local_password_login_blocked" in result["error"]
+
+    def test_missing_required_subtest_fails(self) -> None:
+        """Fail when a required subtest is omitted."""
+        tests = {
+            "sso_enforcement_enabled": {"passed": True},
+            "federated_login_allowed": {"passed": True},
+            "local_password_login_blocked": {"passed": True},
+        }
+        result = FederatedSsoEnforcementCheck(config=_federated_sso_config(tests)).execute()
+
+        assert result["passed"] is False
+        assert "non_federated_access_blocked" in result["error"]
+
+    def test_missing_required_interface_fails(self) -> None:
+        """Fail listing missing access surfaces when enforcement does not cover all four."""
+        result = FederatedSsoEnforcementCheck(config=_federated_sso_config(enforced_interfaces=["ui", "cli"])).execute()
+
+        assert result["passed"] is False
+        assert "api, admin" in result["error"]
+
+    @pytest.mark.parametrize("bad_interfaces", [[], "ui,cli,api,admin", 4, ["ui", 123, "api", "admin"], ["ui", " "]])
+    def test_invalid_enforced_interfaces_fails(self, bad_interfaces: Any) -> None:
+        """Fail cleanly without raising when enforced_interfaces is empty or has non-string items."""
+        result = FederatedSsoEnforcementCheck(
+            config=_federated_sso_config(enforced_interfaces=bad_interfaces)
+        ).execute()
+
+        assert result["passed"] is False
+        assert "enforced_interfaces" in result["error"]
+
+    def test_skips_when_step_or_subtest_marked_skipped(self) -> None:
+        """Skip when top-level step or a required subtest emits a structured skip."""
+        with pytest.raises(pytest.skip.Exception, match="SSO check unavailable"):
+            FederatedSsoEnforcementCheck(
+                config={"step_output": {"success": True, "skipped": True, "skip_reason": "SSO check unavailable"}}
+            ).execute()
+
+        tests = {
+            "sso_enforcement_enabled": {"passed": True},
+            "federated_login_allowed": {"passed": True},
+            "local_password_login_blocked": {"passed": True},
+            "non_federated_access_blocked": {"skipped": True, "skip_reason": "CLI probe skipped"},
+        }
+        with pytest.raises(pytest.skip.Exception, match="CLI probe skipped"):
+            FederatedSsoEnforcementCheck(config=_federated_sso_config(tests)).execute()

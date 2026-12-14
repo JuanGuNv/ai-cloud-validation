@@ -1009,3 +1009,62 @@ class AuditLogRetentionCheck(BaseValidation):
             return
 
         self.set_passed("Audit log retention verified")
+
+
+class FederatedSsoEnforcementCheck(BaseValidation):
+    """Validate federated SSO is enforced and local login is restricted (SEC26-01).
+
+    Verifies that an authorized administrator can enforce federated SSO for a
+    tenant, that federated SSO sign-in succeeds, that local username/password
+    and other non-federated login attempts by regular users are rejected, and
+    that enforcement covers all required access surfaces (UI, CLI, API, and
+    administrative interfaces).
+
+    Config:
+        step_output: The federated_sso_enforcement step output to check
+
+    Step output:
+        enforced_interfaces: List of strings covering ``ui``, ``cli``,
+            ``api``, and ``admin``
+        skipped: True when SSO enforcement cannot be verified
+        skip_reason: Human-readable skip reason when skipped is True
+        tests: dict with sso_enforcement_enabled, federated_login_allowed,
+               local_password_login_blocked, non_federated_access_blocked
+    """
+
+    description: ClassVar[str] = "Check federated SSO is enforced and local login is restricted"
+    REQUIRED_INTERFACES: ClassVar[tuple[str, ...]] = ("ui", "cli", "api", "admin")
+
+    def run(self) -> None:
+        """Validate required federated-SSO enforcement results from step output."""
+        step_output = self.config.get("step_output", {})
+        if step_output.get("skipped") is True:
+            pytest.skip(step_output.get("skip_reason") or "Federated SSO enforcement validation skipped")
+
+        required = [
+            "sso_enforcement_enabled",
+            "federated_login_allowed",
+            "local_password_login_blocked",
+            "non_federated_access_blocked",
+        ]
+        if not check_required_tests(self, required, "Federated SSO enforcement tests failed"):
+            return
+
+        raw_interfaces = step_output.get("enforced_interfaces")
+        if not isinstance(raw_interfaces, list) or not raw_interfaces:
+            self.set_failed("Federated SSO enforcement output missing non-empty list 'enforced_interfaces'")
+            return
+
+        covered: set[str] = set()
+        for entry in raw_interfaces:
+            if not isinstance(entry, str) or not entry.strip():
+                self.set_failed(f"Federated SSO 'enforced_interfaces' contains invalid entry: {entry!r}")
+                return
+            covered.add(entry.strip().lower())
+
+        missing = [iface for iface in self.REQUIRED_INTERFACES if iface not in covered]
+        if missing:
+            self.set_failed(f"Federated SSO enforcement missing required interfaces: {', '.join(missing)}")
+            return
+
+        self.set_passed(f"Federated SSO enforcement verified across {', '.join(sorted(covered))} interfaces")

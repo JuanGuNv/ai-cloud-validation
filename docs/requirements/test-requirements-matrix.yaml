@@ -2579,6 +2579,13 @@ mappings:
         coverage: full
     annotations: ''
     notes: ''
+  - test_id: SEC26-01
+    requirements:
+      - req_id: SEC26
+        source: offtake
+        coverage: full
+    annotations: ''
+    notes: ''
   - test_id: SEC04-02
     requirements:
       - req_id: SEC04
