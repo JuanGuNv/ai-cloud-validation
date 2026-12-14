@@ -53,6 +53,12 @@ def test_provider_template_contract(demo: bool) -> None:
     check.run()
     assert check.passed is demo
     assert result.returncode == (0 if demo else 1)
-    if not demo:
-        assert output["enforced_interfaces"] == []
+    if demo:
+        for check_name in ("local_password_login_blocked", "non_federated_access_blocked"):
+            probes = output["tests"][check_name]["probes"]
+            assert {probe["interface"] for probe in probes} == {"ui", "cli", "api", "admin"}
+            assert all(probe["rejection_stage"] == "authentication" for probe in probes)
+    else:
+        assert output["tests"]["local_password_login_blocked"]["probes"] == []
+        assert output["tests"]["non_federated_access_blocked"]["probes"] == []
         assert "Not implemented" in output["error"]

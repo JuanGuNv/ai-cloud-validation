@@ -3624,7 +3624,7 @@ docs/requirements/test-requirements-matrix.yaml. Run `make plan` to regenerate.
 | [[SEC26-01]]SEC26-01
 | Security & Identity
 | Authentication
-| Verify authorized administrators can enforce federated SSO and restrict local password and non-federated login for regular users across UI, CLI, API, and admin interfaces
+| Verify authorized administrators can enforce federated SSO for a tenant and restrict local password and non-federated login for regular users across UI, CLI, API, and admin interfaces
 | SEC26
 | offtake
 | full

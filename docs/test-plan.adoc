@@ -5629,7 +5629,7 @@ a|
 |
 | M5
 |
-| Verify authorized administrators can enforce federated SSO and restrict local password and non-federated login for regular users across UI, CLI, API, and admin interfaces
+| Verify authorized administrators can enforce federated SSO for a tenant and restrict local password and non-federated login for regular users across UI, CLI, API, and admin interfaces
 | published
 |
 

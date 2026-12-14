@@ -5150,7 +5150,7 @@ domains:
                 test_id: SEC07-01
                 actor: operator
                 status: published
-              - summary: Verify authorized administrators can enforce federated SSO and restrict local password and non-federated login for regular users across UI, CLI, API, and admin interfaces
+              - summary: Verify authorized administrators can enforce federated SSO for a tenant and restrict local password and non-federated login for regular users across UI, CLI, API, and admin interfaces
                 labels:
                   - iam
                   - offtake

@@ -20,7 +20,7 @@ MFA enforcement, tenant isolation, console RBAC, and other platform security
 requirements (SEC* test IDs).
 """
 
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import pytest
 
@@ -1015,56 +1015,89 @@ class FederatedSsoEnforcementCheck(BaseValidation):
     """Validate federated SSO is enforced and local login is restricted (SEC26-01).
 
     Verifies that an authorized administrator can enforce federated SSO for a
-    tenant, that federated SSO sign-in succeeds, that local username/password
-    and other non-federated login attempts by regular users are rejected, and
-    that enforcement covers all required access surfaces (UI, CLI, API, and
-    administrative interfaces).
+    tenant, that federated SSO sign-in succeeds for a regular user in that
+    tenant, and that local username/password and other non-federated login
+    attempts are rejected at authentication across every required access
+    surface (UI, CLI, API, and administrative interfaces).
 
     Config:
         step_output: The federated_sso_enforcement step output to check
 
     Step output:
-        enforced_interfaces: List of strings covering ``ui``, ``cli``,
-            ``api``, and ``admin``
         skipped: True when SSO enforcement cannot be verified
         skip_reason: Human-readable skip reason when skipped is True
         tests: dict with sso_enforcement_enabled, federated_login_allowed,
-               local_password_login_blocked, non_federated_access_blocked
+               local_password_login_blocked (with per-interface probes),
+               non_federated_access_blocked (with per-interface probes).
+               Each probe entry must include ``interface`` (covering ``ui``,
+               ``cli``, ``api``, ``admin``), ``passed: true``, and
+               ``rejection_stage: "authentication"``.
     """
 
     description: ClassVar[str] = "Check federated SSO is enforced and local login is restricted"
     REQUIRED_INTERFACES: ClassVar[tuple[str, ...]] = ("ui", "cli", "api", "admin")
+    PROBE_BOUND_TESTS: ClassVar[tuple[str, ...]] = (
+        "local_password_login_blocked",
+        "non_federated_access_blocked",
+    )
+
+    def _validate_interface_probes(self, test_name: str, test_entry: dict[str, Any]) -> bool:
+        """Verify per-interface authentication-stage rejection probes cover all required surfaces."""
+        probes = test_entry.get("probes")
+        if not isinstance(probes, list) or not probes:
+            self.set_failed(f"Federated SSO check '{test_name}' missing non-empty 'probes' list")
+            return False
+
+        covered: set[str] = set()
+        for probe in probes:
+            if not isinstance(probe, dict):
+                self.set_failed(f"Federated SSO check '{test_name}' contains non-object probe: {probe!r}")
+                return False
+            iface = probe.get("interface")
+            if not isinstance(iface, str) or not iface.strip():
+                self.set_failed(f"Federated SSO check '{test_name}' probe missing non-empty 'interface'")
+                return False
+            iface_norm = iface.strip().lower()
+            if probe.get("passed") is not True:
+                self.set_failed(f"Federated SSO check '{test_name}' failed for interface '{iface_norm}'")
+                return False
+            stage = probe.get("rejection_stage")
+            if not isinstance(stage, str) or stage.strip().lower() != "authentication":
+                self.set_failed(
+                    f"Federated SSO check '{test_name}' interface '{iface_norm}' must prove "
+                    f"rejection_stage='authentication' (got {stage!r})"
+                )
+                return False
+            covered.add(iface_norm)
+
+        missing = [iface for iface in self.REQUIRED_INTERFACES if iface not in covered]
+        if missing:
+            self.set_failed(
+                f"Federated SSO check '{test_name}' probes missing required interfaces: {', '.join(missing)}"
+            )
+            return False
+        return True
 
     def run(self) -> None:
         """Validate required federated-SSO enforcement results from step output."""
-        step_output = self.config.get("step_output", {})
-        if step_output.get("skipped") is True:
-            pytest.skip(step_output.get("skip_reason") or "Federated SSO enforcement validation skipped")
+        step_output = self.config.get("step_output")
+        if not isinstance(step_output, dict):
+            self.set_failed("Federated SSO enforcement output must be a JSON object")
+            return
 
         required = [
             "sso_enforcement_enabled",
             "federated_login_allowed",
-            "local_password_login_blocked",
-            "non_federated_access_blocked",
+            *self.PROBE_BOUND_TESTS,
         ]
         if not check_required_tests(self, required, "Federated SSO enforcement tests failed"):
             return
 
-        raw_interfaces = step_output.get("enforced_interfaces")
-        if not isinstance(raw_interfaces, list) or not raw_interfaces:
-            self.set_failed("Federated SSO enforcement output missing non-empty list 'enforced_interfaces'")
-            return
-
-        covered: set[str] = set()
-        for entry in raw_interfaces:
-            if not isinstance(entry, str) or not entry.strip():
-                self.set_failed(f"Federated SSO 'enforced_interfaces' contains invalid entry: {entry!r}")
+        tests = step_output.get("tests", {})
+        for check_name in self.PROBE_BOUND_TESTS:
+            if not self._validate_interface_probes(check_name, tests[check_name]):
                 return
-            covered.add(entry.strip().lower())
 
-        missing = [iface for iface in self.REQUIRED_INTERFACES if iface not in covered]
-        if missing:
-            self.set_failed(f"Federated SSO enforcement missing required interfaces: {', '.join(missing)}")
-            return
-
-        self.set_passed(f"Federated SSO enforcement verified across {', '.join(sorted(covered))} interfaces")
+        self.set_passed(
+            f"Federated SSO enforcement verified across {', '.join(sorted(self.REQUIRED_INTERFACES))} interfaces"
+        )
