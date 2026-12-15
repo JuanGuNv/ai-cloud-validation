@@ -380,6 +380,29 @@ tests:
 
 The import path is relative to the importing file. The imported config provides the base step list, phases, and validations. Nested dictionaries (like `tests.settings`) are deep-merged, but list fields (like `commands.<platform>.steps`) are **replaced as a whole** - if you set `steps:` in the provider config, include the full desired list. See the [AWS reference implementation](../references/aws.md) for working examples.
 
+### Inspecting configured checks
+
+List checks declared directly in a suite, running from the repository root:
+
+```bash
+uv run isvctl docs tests -f isvctl/configs/suites/vm.yaml
+```
+
+`isvctl docs tests -f` does not resolve suite imports. To inspect a provider's
+inherited checks without executing lifecycle steps or host probes, use a dry-run,
+replacing `<provider-config>` with its YAML path:
+
+```bash
+uv run isvctl test run -f <provider-config> --dry-run --no-upload
+```
+
+The resolved plan shows `[RUN]` or `[SKIP]` for each check, with reasons for skipped
+checks. To read a check's detailed documentation, use its class name from the plan:
+
+```bash
+uv run isvctl docs tests --info <CheckName>
+```
+
 ## Template Variables
 
 ### Referencing Step Outputs
